@@ -1,5 +1,5 @@
 const { bookings, nextBookingId } = require('./store')
-const { getEventType } = require('./slots')
+const { getEventType, invalidateSlotsForBooking } = require('./slots')
 
 const create = (payload) => {
     const eventType = getEventType(payload.eventTypeId)
@@ -23,19 +23,24 @@ const create = (payload) => {
     }
 
     bookings.push(booking)
+    invalidateSlotsForBooking(booking)
 
     return booking
 }
 
 const list = () => {
-    return [...bookings].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    return bookings
+        .filter((b) => b.status === 'confirmed')
+        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
 }
 
+// Simple cancel: remove the booking for that day so its slots become free again.
 const cancel = (id) => {
-    const booking = bookings.find((b) => b.id === id)
-    if (!booking) throw new Error('booking not found')
+    const index = bookings.findIndex((b) => b.id === id)
+    if (index === -1) throw new Error('booking not found')
 
-    booking.status = 'cancelled'
+    const [booking] = bookings.splice(index, 1)
+    invalidateSlotsForBooking(booking)
 
     return booking
 }

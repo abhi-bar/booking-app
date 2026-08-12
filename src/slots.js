@@ -2,6 +2,11 @@ const { HOST, availability, eventTypes, bookings } = require('./store')
 
 const DAY_KEYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
 
+// Per-calendar-date cache of computed free slots.
+// Key: `${dateStr}:${eventTypeId}` → slot list.
+// Weekday `availability` remains the only hours source of truth; this map never stores hours.
+const slotsByDate = new Map()
+
 const getEventType = (eventTypeId) => eventTypes.find((e) => e.id === eventTypeId)
 
 const pad = (n) => String(n).padStart(2, '0')
@@ -12,6 +17,25 @@ const minutesOf = (hhmm) => {
 }
 
 const asTime = (minutes) => `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`
+
+const cacheKey = (eventTypeId, dateStr) => `${dateStr}:${eventTypeId}`
+
+const dateFromInstant = (iso) => {
+    const shifted = new Date(new Date(iso).getTime() + HOST.offsetMinutes * 60 * 1000)
+    return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`
+}
+
+// Drop every cached slot list for one calendar day (all event types).
+// Other days / other weeks keep their entries — one day's bookings do not touch them.
+const invalidateSlotsForDate = (dateStr) => {
+    for (const key of slotsByDate.keys()) {
+        if (key.startsWith(`${dateStr}:`)) slotsByDate.delete(key)
+    }
+}
+
+const invalidateSlotsForBooking = (booking) => {
+    invalidateSlotsForDate(dateFromInstant(booking.startsAt))
+}
 
 // '2026-08-13' + '09:00' -> the UTC instant for that wall clock time in the host's timezone
 const toInstant = (dateStr, hhmm) => {
@@ -32,30 +56,42 @@ const dayKeyFor = (dateStr) => {
     return DAY_KEYS[new Date(Date.UTC(year, month - 1, day)).getUTCDay()]
 }
 
+// Busy = meeting + that booking's buffer. Buffer does not shrink the day's hours.
 const overlaps = (slot, booking) => {
+    const bookedType = getEventType(booking.eventTypeId)
+    const bufferMs = (bookedType ? bookedType.bufferMinutes : 0) * 60 * 1000
     const bookingStart = new Date(booking.startsAt)
-    const bookingEnd = new Date(booking.endsAt)
-    return slot.startsAt < bookingEnd && slot.endsAt > bookingStart
+    const bookingBusyEnd = new Date(new Date(booking.endsAt).getTime() + bufferMs)
+    return slot.startsAt < bookingBusyEnd && slot.endsAt > bookingStart
 }
 
-// the buffer is dead time after a meeting, so the last meeting of the day has to end
-// early enough for its buffer to still fit inside working hours
-const applyBuffer = (windows, eventType) => {
-    windows.forEach((w) => {
-        w.end = asTime(minutesOf(w.end) - eventType.bufferMinutes)
-    })
+// Only confirmed bookings on this host-local calendar day.
+// Other days' events never enter the overlap check for this date.
+const bookingsForDate = (dateStr) =>
+    bookings.filter(
+        (b) => b.status === 'confirmed' && dateFromInstant(b.startsAt) === dateStr
+    )
 
-    return windows
+// Copy windows only — do not subtract buffer from end.
+// Working hours stay full (e.g. 09:00–19:00); buffer is enforced via overlaps on bookings.
+const applyBuffer = (windows, _eventType) => {
+    return windows.map((w) => ({
+        day: w.day,
+        start: w.start,
+        end: w.end
+    }))
 }
 
-const getSlots = (eventTypeId, dateStr) => {
+const computeSlots = (eventTypeId, dateStr) => {
     const eventType = getEventType(eventTypeId)
     if (!eventType) return []
 
-    const windows = availability.filter((w) => w.day === dayKeyFor(dateStr))
-    if (!windows.length) return []
+    const template = availability.filter((w) => w.day === dayKeyFor(dateStr))
+    if (!template.length) return []
 
-    applyBuffer(windows, eventType)
+    const windows = applyBuffer(template, eventType)
+    const dayBookings = bookingsForDate(dateStr)
+    const durationMs = eventType.durationMinutes * 60 * 1000
 
     const slots = []
 
@@ -65,10 +101,12 @@ const getSlots = (eventTypeId, dateStr) => {
         let cursor = windowStart
 
         while (cursor < windowEnd) {
-            const endsAt = new Date(cursor.getTime() + eventType.durationMinutes * 60 * 1000)
-            const slot = { startsAt: new Date(cursor), endsAt }
+            const endsAt = new Date(cursor.getTime() + durationMs)
+            // Meeting must finish by working-hours end; buffer may extend past that.
+            if (endsAt > windowEnd) break
 
-            const taken = bookings.some((b) => overlaps(slot, b))
+            const slot = { startsAt: new Date(cursor), endsAt }
+            const taken = dayBookings.some((b) => overlaps(slot, b))
 
             if (!taken) {
                 slots.push({
@@ -85,4 +123,25 @@ const getSlots = (eventTypeId, dateStr) => {
     return slots
 }
 
-module.exports = { getSlots, getEventType, overlaps, toInstant, toLocalTime, applyBuffer }
+const getSlots = (eventTypeId, dateStr) => {
+    const key = cacheKey(eventTypeId, dateStr)
+    if (slotsByDate.has(key)) return slotsByDate.get(key)
+
+    const slots = computeSlots(eventTypeId, dateStr)
+    slotsByDate.set(key, slots)
+    return slots
+}
+
+module.exports = {
+    getSlots,
+    getEventType,
+    overlaps,
+    toInstant,
+    toLocalTime,
+    applyBuffer,
+    invalidateSlotsForDate,
+    invalidateSlotsForBooking,
+    slotsByDate,
+    minutesOf,
+    asTime
+}
